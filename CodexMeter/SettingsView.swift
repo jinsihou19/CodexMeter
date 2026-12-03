@@ -6,6 +6,19 @@ import CodexMeterShared
 import SwiftUI
 import WidgetKit
 
+private extension GeminiModelsUsageSource {
+    /// 标记快照的实际来源，避免将回退读取误认成另一个账户的额度。
+    var displayTitle: String? {
+        switch self {
+        case .antigravityLocal: "Antigravity 本地服务"
+        case .antigravityCLI: "独立 Antigravity CLI"
+        case .geminiMacCLI: "Gemini Mac 内置 agy"
+        case .googleOAuth: "Google OAuth"
+        case .unknown: nil
+        }
+    }
+}
+
 /// 统一管理静默检测和用户主动安装；定时检测只更新应用内提示，不主动弹出窗口。
 @MainActor
 final class AppUpdater: NSObject, ObservableObject, SPUUpdaterDelegate, @preconcurrency SPUStandardUserDriverDelegate {
@@ -228,6 +241,10 @@ struct SettingsView: View {
     @State private var isOfficeExpanded = false
     @State private var configurationInfo = CodexConfigurationInfo.current()
     @State private var previewSnapshot: UsageSnapshot?
+    @State private var antigravitySnapshot: GeminiModelsSnapshot?
+    @State private var antigravityLocalUsage: LocalAntigravityUsageSnapshot?
+    @State private var antigravityPeriod = LocalAntigravityUsagePeriod.thisMonth
+    @State private var antigravityHeatmapMode = LocalUsageHeatmapMode.daily
     @State private var launchAtLoginEnabled = false
     @State private var launchAtLoginError: String?
     @State private var cacheActionMessage: String?
@@ -238,6 +255,17 @@ struct SettingsView: View {
     @State private var explicitlyUsesCustomColors = false
     @Environment(\.colorScheme) private var systemColorScheme
     private let hookActivityURL = CodexHookActivityLocation.activityURL()
+    private let antigravityUpdates: AnyPublisher<GeminiModelsSnapshot?, Never>
+    private let antigravityLocalUsageUpdates: AnyPublisher<LocalAntigravityUsageSnapshot?, Never>
+
+    /// Antigravity 预览直接订阅主应用的配额与本机消耗，独立刷新时也能立即显示。
+    init(
+        antigravityUpdates: AnyPublisher<GeminiModelsSnapshot?, Never> = Empty().eraseToAnyPublisher(),
+        antigravityLocalUsageUpdates: AnyPublisher<LocalAntigravityUsageSnapshot?, Never> = Empty().eraseToAnyPublisher()
+    ) {
+        self.antigravityUpdates = antigravityUpdates
+        self.antigravityLocalUsageUpdates = antigravityLocalUsageUpdates
+    }
 
     /// 使用应用级 Sparkle 控制器，确保设置页关闭后后台检查仍继续工作。
     private var updater: SPUUpdater {
@@ -318,6 +346,8 @@ struct SettingsView: View {
         .onReceive(NotificationCenter.default.publisher(for: .usageSnapshotDidChange)) { _ in
             loadPreviewSnapshot()
         }
+        .onReceive(antigravityUpdates) { antigravitySnapshot = $0 }
+        .onReceive(antigravityLocalUsageUpdates) { antigravityLocalUsage = $0 }
     }
 
     /// 从普通图片资源读取当前明暗模式图标，避免非默认 App Icon Set 被构建缓存替换。
@@ -980,7 +1010,7 @@ struct SettingsView: View {
         .scrollContentBackground(.hidden)
     }
 
-    /// Gemini 页保存独立展示偏好，并用共享额度卡呈现随快照更新的实际使用进度。
+    /// Antigravity 页统一配置模型额度和展示选项，并标明当前快照的实际读取来源。
     private var geminiPane: some View {
         Form {
             Section {
@@ -1022,17 +1052,31 @@ struct SettingsView: View {
                         geminiSettings: GeminiModelsSettings(defaults: MenuBarDisplaySettings.sharedDefaults),
                         displaySettings: currentSettings,
                         showsPaceComparison: currentPopoverSettings.showsPaceComparison,
-                        snapshot: previewSnapshot?.geminiModels,
+                        snapshot: antigravitySnapshot,
                         errorMessage: nil,
                         formatter: UsageFormatter(language: activeLanguage),
                         resetTimeDisplayStyle: currentPopoverSettings.resetTimeDisplayStyle,
                         onPaceMarkerHoverChange: { _, _ in }
                     )
+                    if let sourceTitle = antigravitySnapshot?.source.displayTitle {
+                        LabeledContent(localized("数据来源"), value: localized(sourceTitle))
+                    }
+                }
+
+                Section {
+                    AntigravityLocalUsageSection(
+                        snapshot: antigravityLocalUsage,
+                        formatter: UsageFormatter(language: activeLanguage),
+                        selectedPeriod: $antigravityPeriod,
+                        heatmapMode: $antigravityHeatmapMode,
+                        showsCardBackground: false,
+                        heatmapWeekCount: 52
+                    )
                 }
             }
 
             Section {
-                Text(AppLocalization.string("配额优先读取正在运行的 Antigravity，本地服务不可用时尝试已保存的 Google OAuth。"))
+                Text(localized("配额依次读取正在运行的 Antigravity、本机独立安装的 agy、Gemini Mac 自带的 agy 和已保存的 Google OAuth。"))
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

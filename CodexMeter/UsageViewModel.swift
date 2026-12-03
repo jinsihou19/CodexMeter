@@ -1,21 +1,31 @@
+// 维护用量快照、配额重置检测和主应用的提醒状态。
 import CodexMeterShared
 import Foundation
 import OSLog
 @preconcurrency import UserNotifications
 import WidgetKit
 
-/// 标记触发系统通知的额度供应商，确保 Codex 与 Antigravity 的提醒文案可区分。
-enum UsageNotificationProvider: String, Equatable, Sendable {
-    case codex
-    case antigravity
+/// 描述额度来源的稳定标识、显示名称，以及投递提醒时检查的启用规则。
+struct UsageNotificationProvider: Equatable, Sendable {
+    let id: String
+    let title: String
+    let isEnabled: @Sendable (UserDefaults) -> Bool
 
-    var title: String {
-        switch self {
-        case .codex:
-            "Codex"
-        case .antigravity:
-            "Antigravity"
-        }
+    static let codex = Self(id: "codex", title: "Codex")
+    static let antigravity = Self(id: "antigravity", title: "Antigravity") {
+        GeminiModelsSettings(defaults: $0).isEnabled
+    }
+
+    /// 使用稳定且唯一的标识记录提醒状态；未提供启用规则时允许提醒。
+    init(id: String, title: String, isEnabled: @escaping @Sendable (UserDefaults) -> Bool = { _ in true }) {
+        self.id = id
+        self.title = title
+        self.isEnabled = isEnabled
+    }
+
+    /// 标识决定来源身份，显示名称和启用规则可以随提供方配置变化。
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.id == rhs.id
     }
 }
 
@@ -378,20 +388,28 @@ enum CodexSessionStarter {
     }
 }
 
-/// 把用量边界事件交给 macOS 通知中心；权限请求只由用户主动开启设置时触发。
+/// 根据偏好发送用量通知与烟花；每个供应商的自动重置提醒独立冷却一小时。
 @MainActor
 final class UsageNotificationController {
+    private static let resetReminderCooldown: TimeInterval = 60 * 60
+    // 沿用运行状态的键名前缀，使冷却时间只留在本机并跨应用重启生效。
+    private static let lastResetReminderKeyPrefix = "celebrations.resetDetectorStates.lastReminderAt."
     private var previousRateLimits: RateLimitSnapshot?
     private var previousGeminiModels: GeminiModelsSnapshot?
     private var resetCelebrationDetector: UsageResetCelebrationDetector
     private var geminiResetCelebrationDetector: UsageResetCelebrationDetector
+    private var pendingNotifications: [UsageNotificationEvent] = []
+    private var submittingNotifications: [String: UsageNotificationProvider] = [:]
+    private var isCheckingNotificationSettings = false
     private let defaults: UserDefaults
-    private let playConfetti: (UsageResetCelebrationOption) -> Void
+    private let discardConfetti: (UsageNotificationProvider) -> Void
+    private let playConfetti: (UsageNotificationProvider, UsageResetCelebrationOption) -> Void
 
-    /// 注入带窗口类型的彩带播放动作，使重置判断保持可测试且不依赖窗口实现。
+    /// 注入带来源的烟花播放和撤销动作，提醒状态独立于窗口实现。
     init(
         defaults: UserDefaults = MenuBarDisplaySettings.sharedDefaults,
-        playConfetti: @escaping (UsageResetCelebrationOption) -> Void = { _ in }
+        discardConfetti: @escaping (UsageNotificationProvider) -> Void = { _ in },
+        playConfetti: @escaping (UsageNotificationProvider, UsageResetCelebrationOption) -> Void = { _, _ in }
     ) {
         self.defaults = defaults
         self.resetCelebrationDetector = UsageResetCelebrationDetector(defaults: defaults)
@@ -399,6 +417,7 @@ final class UsageNotificationController {
             defaults: defaults,
             namespace: "antigravity"
         )
+        self.discardConfetti = discardConfetti
         self.playConfetti = playConfetti
     }
 
@@ -418,11 +437,16 @@ final class UsageNotificationController {
     func disableAntigravity() {
         previousGeminiModels = nil
         geminiResetCelebrationDetector.reset()
+        discardPendingReminders(for: .antigravity)
     }
 
-    /// 处理新快照并返回本轮生成的通知事件；Antigravity 总开关同时决定其通知和彩带是否生效。
+    /// 处理快照并交付本轮通知；可指定处理时间和投递动作，以验证冷却期和事件数量。
     @discardableResult
-    func process(_ snapshot: UsageSnapshot) -> [UsageNotificationEvent] {
+    func process(
+        _ snapshot: UsageSnapshot,
+        now: Date = .now,
+        enqueue: (([UsageNotificationEvent]) -> Void)? = nil
+    ) -> [UsageNotificationEvent] {
         let current = snapshot.rateLimits
         let previousCodex = previousRateLimits
         let previousGemini = previousGeminiModels
@@ -431,11 +455,6 @@ final class UsageNotificationController {
             previousRateLimits = current
             previousGeminiModels = geminiEnabled ? snapshot.geminiModels : nil
         }
-        let celebrationOption = UsageResetCelebrationOption(
-            rawValue: defaults.string(
-                forKey: UsageCelebrationPreferenceKeys.resetOption
-            ) ?? ""
-        ) ?? .off
         let settings = UsageNotificationSettings(defaults: defaults)
         if !geminiEnabled {
             disableAntigravity()
@@ -450,24 +469,10 @@ final class UsageNotificationController {
         } else {
             geminiResetEvents = []
         }
-        let resetKinds = (codexResetEvents + geminiResetEvents).map(\.kind)
-        let celebrationType = resetKinds.first(where: {
-            $0 == .weekly && celebrationOption.celebratesWeeklyReset
-        }) ?? resetKinds.first(where: {
-            $0 == .session && celebrationOption.celebratesSessionReset
-        })
-        if let celebrationType {
-            playConfetti(celebrationType)
-        }
-        var events: [UsageNotificationEvent] = []
-        if settings.notifiesWhenReset {
-            events += codexResetEvents.map {
-                .reset(provider: .codex, windowTitle: $0.windowTitle)
-            }
-            events += geminiResetEvents.map {
-                .reset(provider: .antigravity, windowTitle: $0.windowTitle)
-            }
-        }
+        var events = resetReminders(for: [
+            (.codex, codexResetEvents),
+            (.antigravity, geminiResetEvents)
+        ], settings: settings, now: now)
         if let previousCodex {
             events += UsageNotificationEventResolver.events(
                 previous: previousCodex,
@@ -489,39 +494,129 @@ final class UsageNotificationController {
             return []
         }
 
-        Self.enqueueNotifications(events)
+        if let enqueue {
+            enqueue(events)
+        } else {
+            enqueueNotifications(events)
+        }
         return events
     }
 
-    /// 在系统通知回调队列复核权限和厂商开关，关闭后不投递已经进入异步队列的 Antigravity 事件。
-    private nonisolated static func enqueueNotifications(_ events: [UsageNotificationEvent]) {
+    /// 接收各额度来源的一批重置事件，按来源标识防抖，播放烟花并返回待投递的系统通知。
+    func resetReminders(
+        for reports: [(provider: UsageNotificationProvider, resets: [UsageResetEvent])],
+        settings: UsageNotificationSettings,
+        now: Date
+    ) -> [UsageNotificationEvent] {
+        let celebrationOption = UsageResetCelebrationOption(
+            rawValue: defaults.string(forKey: UsageCelebrationPreferenceKeys.resetOption) ?? ""
+        ) ?? .off
+        var events: [UsageNotificationEvent] = []
+        for (provider, resets) in reports where !resets.isEmpty && provider.isEnabled(defaults) {
+            let celebration = resets.first {
+                $0.kind == .weekly && celebrationOption.celebratesWeeklyReset
+            } ?? resets.first {
+                $0.kind == .session && celebrationOption.celebratesSessionReset
+            }
+            let resetNotification = settings.notifiesWhenReset ? (celebration ?? resets.first) : nil
+            guard celebration != nil || resetNotification != nil else { continue }
+            let key = Self.lastResetReminderKeyPrefix + provider.id + ".v1"
+            if let lastReminder = defaults.object(forKey: key) as? Date,
+               now.timeIntervalSince(lastReminder) < Self.resetReminderCooldown
+            {
+                continue
+            }
+            // 同一来源的多个窗口合成一次提醒，其他来源的提醒时间不参与判断。
+            defaults.set(now, forKey: key)
+            if let celebration {
+                playConfetti(provider, celebration.kind)
+            }
+            if let resetNotification {
+                events.append(.reset(provider: provider, windowTitle: resetNotification.windowTitle))
+            }
+        }
+        return events
+    }
+
+    /// 串行后台队列负责移除待投递通知，避免系统通知服务卡顿时阻塞主线程 UI。
+    private nonisolated static let notificationRemovalQueue = DispatchQueue(
+        label: "com.jinsihou.CodexMeter.notifications.removal",
+        qos: .utility
+    )
+
+    /// 删除来源在应用内等待及正在交给系统的提醒，保留其他来源的队列。
+    private func discardPendingReminders(for provider: UsageNotificationProvider) {
+        discardConfetti(provider)
+        pendingNotifications.removeAll { $0.provider == provider }
+        let identifiers = submittingNotifications.compactMap { $0.value == provider ? $0.key : nil }
+        guard !identifiers.isEmpty else { return }
+        for identifier in identifiers {
+            submittingNotifications.removeValue(forKey: identifier)
+        }
+        Self.removePendingNotificationsOffMain(identifiers)
+    }
+
+    /// 将通知清理投递到独立串行 utility 队列，保持移除顺序且绝不卡住主线程。
+    private nonisolated static func removePendingNotificationsOffMain(_ identifiers: [String]) {
+        guard !identifiers.isEmpty else { return }
+        notificationRemovalQueue.async {
+            UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: identifiers)
+        }
+    }
+
+    /// 等待系统授权设置时合并通知批次，让关闭来源可以立即移除对应事件。
+    private func enqueueNotifications(_ events: [UsageNotificationEvent]) {
+        pendingNotifications.append(contentsOf: events)
+        guard !isCheckingNotificationSettings else { return }
+        isCheckingNotificationSettings = true
+        Self.checkNotificationAuthorization { [weak self] authorized in
+            Task { @MainActor in
+                self?.deliverPendingNotifications(authorized: authorized)
+            }
+        }
+    }
+
+    /// 在回调队列只读取权限，避免旧 SDK 的异步 API 传递不可发送的系统设置对象。
+    private nonisolated static func checkNotificationAuthorization(
+        _ completion: @escaping @Sendable (Bool) -> Void
+    ) {
         let center = UNUserNotificationCenter.current()
         center.getNotificationSettings { settings in
             let authorization = settings.authorizationStatus
-            guard authorization == .authorized || authorization == .provisional else {
-                return
+            completion(authorization == .authorized || authorization == .provisional)
+        }
+    }
+
+    /// 发送仍启用的来源通知；等待系统确认期间保留请求标识，以便关闭时撤销。
+    private func deliverPendingNotifications(authorized: Bool) {
+        isCheckingNotificationSettings = false
+        let events = pendingNotifications
+        pendingNotifications.removeAll()
+        guard authorized else { return }
+
+        let center = UNUserNotificationCenter.current()
+        for event in events where event.provider.isEnabled(defaults) {
+            let content = UNMutableNotificationContent()
+            switch event {
+            case let .depleted(provider, windowTitle):
+                content.title = "\(provider.title) 额度已耗尽"
+                content.body = "\(windowTitle)窗口已无剩余额度。"
+            case let .lowRemaining(provider, windowTitle, remainingText):
+                content.title = "\(provider.title) 额度偏低"
+                content.body = "\(windowTitle)窗口剩余 \(remainingText)。"
+            case let .reset(provider, windowTitle):
+                content.title = "\(provider.title) · \(windowTitle) 已重置"
+                content.body = "额度已恢复，可继续使用。"
             }
-            let geminiEnabled = GeminiModelsSettings(defaults: MenuBarDisplaySettings.sharedDefaults).isEnabled
-            for event in events where event.provider != .antigravity || geminiEnabled {
-                let content = UNMutableNotificationContent()
-                switch event {
-                case let .depleted(provider, windowTitle):
-                    content.title = "\(provider.title) 额度已耗尽"
-                    content.body = "\(windowTitle)窗口已无剩余额度。"
-                case let .lowRemaining(provider, windowTitle, remainingText):
-                    content.title = "\(provider.title) 额度偏低"
-                    content.body = "\(windowTitle)窗口剩余 \(remainingText)。"
-                case let .reset(provider, windowTitle):
-                    content.title = "\(provider.title) · \(windowTitle) 已重置"
-                    content.body = "额度已恢复，可继续使用。"
+            content.sound = .default
+            let identifier = "CodexMeter.usage.\(UUID().uuidString)"
+            submittingNotifications[identifier] = event.provider
+            center.add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil)) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self, self.submittingNotifications.removeValue(forKey: identifier) == nil else { return }
+                    // 关闭与系统接收交错时，再尝试撤销一次尚未送达的对应请求。
+                    Self.removePendingNotificationsOffMain([identifier])
                 }
-                content.sound = .default
-                let request = UNNotificationRequest(
-                    identifier: "CodexMeter.usage.\(UUID().uuidString)",
-                    content: content,
-                    trigger: nil
-                )
-                center.add(request, withCompletionHandler: nil)
             }
         }
     }
@@ -551,6 +646,7 @@ final class UsageViewModel: ObservableObject {
     @Published private(set) var errorMessage: String?
     @Published private(set) var geminiSnapshot: GeminiModelsSnapshot?
     @Published private(set) var geminiErrorMessage: String?
+    @Published private(set) var localAntigravityUsage: LocalAntigravityUsageSnapshot?
 
     private let client: any UsageRateLimitFetching
     private let geminiClient: any GeminiModelsUsageFetching
@@ -562,12 +658,15 @@ final class UsageViewModel: ObservableObject {
     private let processUsageNotifications: @MainActor @Sendable (UsageSnapshot) -> Void
     private let onGeminiDisabled: @MainActor @Sendable () -> Void
     private let localCodexUsageLoader: @Sendable () async -> LocalCodexUsageSnapshot?
+    private let localAntigravityUsageLoader: @Sendable () async -> LocalAntigravityUsageSnapshot?
     private let logger = Logger(subsystem: "com.jinsihou.CodexMeter", category: "Usage")
     private var refreshTask: Task<Void, Never>?
     private var geminiRefreshTask: Task<GeminiModelsSnapshot, Error>?
     private var geminiRefreshGeneration = 0
     private var hasStartedRefreshLoop = false
     private var isRefreshingLocalUsage = false
+    private var isRefreshingLocalAntigravityUsage = false
+    private var lastPublishedWidgetFingerprint: Data?
     private var appBehaviorObserver: NSObjectProtocol?
     private var popoverDisplayObserver: NSObjectProtocol?
     private var geminiSettingsObserver: NSObjectProtocol?
@@ -596,6 +695,9 @@ final class UsageViewModel: ObservableObject {
         onGeminiDisabled: @escaping @MainActor @Sendable () -> Void = {},
         localCodexUsageLoader: @escaping @Sendable () async -> LocalCodexUsageSnapshot? = {
             await LocalCodexUsageReader().load()
+        },
+        localAntigravityUsageLoader: @escaping @Sendable () async -> LocalAntigravityUsageSnapshot? = {
+            await LocalAntigravityUsageReader().load()
         }
     ) {
         self.client = client
@@ -608,6 +710,7 @@ final class UsageViewModel: ObservableObject {
         self.processUsageNotifications = processUsageNotifications
         self.onGeminiDisabled = onGeminiDisabled
         self.localCodexUsageLoader = localCodexUsageLoader
+        self.localAntigravityUsageLoader = localAntigravityUsageLoader
         self.lastShowsResetCredits = resetCreditsVisibilityProvider()
         if let cachedSnapshot = try? store.load() {
             self.snapshot = cachedSnapshot
@@ -726,8 +829,14 @@ final class UsageViewModel: ObservableObject {
         Task { [weak self] in
             await self?.refreshLocalCodexUsage()
         }
+        if geminiSettingsProvider().isEnabled {
+            Task { [weak self] in
+                await self?.refreshLocalAntigravityUsage()
+            }
+        }
         // 本地已有缓存时也要唤醒 WidgetKit，避免上一次空时间线继续显示“暂无数据”。
-        if snapshot != nil {
+        if let snapshot {
+            lastPublishedWidgetFingerprint = snapshot.widgetContentFingerprint()
             reloadWidgetTimelines()
         }
     }
@@ -736,8 +845,31 @@ final class UsageViewModel: ObservableObject {
         let localUsageTask = Task { [weak self] in
             await self?.refreshLocalCodexUsage()
         }
+        let localAntigravityTask = Task { [weak self] in
+            await self?.refreshLocalAntigravityUsage()
+        }
         await refresh(forceRefreshResetCredits: false)
         await localUsageTask.value
+        await localAntigravityTask.value
+    }
+
+    /// 串行刷新 Antigravity 本机 Token 消耗与模型折算；关闭厂商时跳过读取。
+    func refreshLocalAntigravityUsage() async {
+        guard geminiSettingsProvider().isEnabled else {
+            localAntigravityUsage = nil
+            return
+        }
+        guard !isRefreshingLocalAntigravityUsage else { return }
+        isRefreshingLocalAntigravityUsage = true
+        defer { isRefreshingLocalAntigravityUsage = false }
+        let loaded = await localAntigravityUsageLoader()
+        guard geminiSettingsProvider().isEnabled else {
+            localAntigravityUsage = nil
+            return
+        }
+        if let loaded {
+            localAntigravityUsage = loaded
+        }
     }
 
     /// 串行刷新本机统计并合并进已有额度缓存；读取失败时保留最近一次成功结果。
@@ -754,10 +886,25 @@ final class UsageViewModel: ObservableObject {
         guard let cachedSnapshot = snapshot else { return }
         guard cachedSnapshot.localCodexUsage != loadedLocalCodexUsage.summary else { return }
         let updatedSnapshot = cachedSnapshot.withLocalCodexUsage(loadedLocalCodexUsage.summary)
-        try? store.save(updatedSnapshot)
+        persistSnapshotAndReloadWidgetIfNeeded(updatedSnapshot)
         snapshot = updatedSnapshot
         NotificationCenter.default.post(name: .usageSnapshotDidChange, object: updatedSnapshot)
+    }
+
+    /// 按去重后的小组件内容摘要决定是否重写磁盘与刷新 WidgetKit；若缓存文件缺失仍会补写。
+    @discardableResult
+    private func persistSnapshotAndReloadWidgetIfNeeded(_ updatedSnapshot: UsageSnapshot) -> Bool {
+        let fingerprint = updatedSnapshot.widgetContentFingerprint()
+        if let fingerprint,
+           fingerprint == lastPublishedWidgetFingerprint,
+           store.hasSavedSnapshot()
+        {
+            return false
+        }
+        try? store.save(updatedSnapshot)
+        lastPublishedWidgetFingerprint = fingerprint
         reloadWidgetTimelines()
+        return true
     }
 
     /// 用户主动刷新重置卡时绕过每日缓存，确保测试机上已经发放的卡能被立刻补读出来。
@@ -788,14 +935,23 @@ final class UsageViewModel: ObservableObject {
             let updatedSnapshot = networkSnapshot.withLocalCodexUsage(
                 localCodexUsage?.summary ?? snapshot?.localCodexUsage
             ).withGeminiModels(refreshedGeminiSnapshot)
-            try store.save(updatedSnapshot)
+            let fingerprint = updatedSnapshot.widgetContentFingerprint()
+            let shouldPublishWidget = fingerprint == nil
+                || fingerprint != lastPublishedWidgetFingerprint
+                || !store.hasSavedSnapshot()
+            if shouldPublishWidget {
+                try store.save(updatedSnapshot)
+                lastPublishedWidgetFingerprint = fingerprint
+            }
             snapshot = updatedSnapshot
             geminiSnapshot = updatedSnapshot.geminiModels
             NotificationCenter.default.post(name: .usageSnapshotDidChange, object: updatedSnapshot)
             processUsageNotifications(updatedSnapshot)
             errorMessage = nil
             logger.info("Refresh saved snapshot")
-            reloadWidgetTimelines()
+            if shouldPublishWidget {
+                reloadWidgetTimelines()
+            }
         } catch {
             errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             logger.error("Refresh failed: \(self.errorMessage ?? "unknown", privacy: .public)")
@@ -867,7 +1023,11 @@ final class UsageViewModel: ObservableObject {
             disableGeminiModels()
             return
         }
+        let localTask = Task { [weak self] in
+            await self?.refreshLocalAntigravityUsage()
+        }
         let refreshedSnapshot = await refreshGeminiSnapshotIfEnabled()
+        await localTask.value
         guard let refreshedSnapshot else {
             return
         }
@@ -878,11 +1038,10 @@ final class UsageViewModel: ObservableObject {
         guard updatedSnapshot != currentSnapshot else {
             return
         }
-        try? store.save(updatedSnapshot)
+        persistSnapshotAndReloadWidgetIfNeeded(updatedSnapshot)
         snapshot = updatedSnapshot
         processUsageNotifications(updatedSnapshot)
         NotificationCenter.default.post(name: .usageSnapshotDidChange, object: updatedSnapshot)
-        reloadWidgetTimelines()
     }
 
     /// 关闭 Antigravity 后取消读取、清空运行状态，并只从共享快照中移除该厂商数据。
@@ -892,15 +1051,15 @@ final class UsageViewModel: ObservableObject {
         geminiRefreshTask = nil
         geminiSnapshot = nil
         geminiErrorMessage = nil
+        localAntigravityUsage = nil
         onGeminiDisabled()
 
         guard let currentSnapshot = snapshot else { return }
         let updatedSnapshot = currentSnapshot.withGeminiModels(nil)
         guard updatedSnapshot != currentSnapshot else { return }
-        try? store.save(updatedSnapshot)
+        persistSnapshotAndReloadWidgetIfNeeded(updatedSnapshot)
         snapshot = updatedSnapshot
         NotificationCenter.default.post(name: .usageSnapshotDidChange, object: updatedSnapshot)
-        reloadWidgetTimelines()
     }
 
     private static func tone(for remainingPercent: Int?) -> UsageRemainingTone {

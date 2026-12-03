@@ -1,5 +1,6 @@
 // 设置窗口宿主负责 AppKit 外观与窗口尺寸，具体页面和交互由 SwiftUI 管理。
 import AppKit
+import Combine
 import CodexMeterShared
 import SwiftUI
 
@@ -34,7 +35,7 @@ final class SettingsWindowPresenter {
 
     private var window: NSWindow?
     private var officeRestoreFrame: NSRect?
-    private let makeContentViewController: @MainActor () -> NSViewController
+    private var makeContentViewController: @MainActor () -> NSViewController
     private let prepareApplicationForWindow: @MainActor () -> Void
     private let activateApplication: @MainActor () -> Void
 
@@ -54,6 +55,18 @@ final class SettingsWindowPresenter {
         self.makeContentViewController = makeContentViewController
         self.prepareApplicationForWindow = prepareApplicationForWindow
         self.activateApplication = activateApplication
+    }
+
+    /// 将主应用的配额与本地消耗发布者接到设置页，避免两个窗口各自读取同一份数据。
+    func useUsageModel(_ viewModel: UsageViewModel) {
+        makeContentViewController = {
+            NSHostingController(
+                rootView: SettingsView(
+                    antigravityUpdates: viewModel.$geminiSnapshot.eraseToAnyPublisher(),
+                    antigravityLocalUsageUpdates: viewModel.$localAntigravityUsage.eraseToAnyPublisher()
+                )
+            )
+        }
     }
 
     @discardableResult

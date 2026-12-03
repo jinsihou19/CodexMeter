@@ -433,6 +433,114 @@ final class UsageViewModelTests: XCTestCase {
         XCTAssertFalse(detector.process(reset, option: .weekly))
     }
 
+    /// 验证各来源独立冷却、同轮可各提醒一次，应用重启和被抑制的重置不会重开计时。
+    func testResetRemindersUseOneHourCooldownPerProvider() {
+        let suiteName = "UsageViewModelTests.ResetReminderCooldown.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set(true, forKey: GeminiModelsPreferenceKeys.isEnabled)
+        defaults.set(true, forKey: UsageNotificationPreferenceKeys.notifiesWhenReset)
+        defaults.set(UsageResetCelebrationOption.both.rawValue, forKey: UsageCelebrationPreferenceKeys.resetOption)
+        var notifications: [UsageNotificationEvent] = []
+        var fireworks: [UsageResetCelebrationOption] = []
+
+        /// 用同一个本机偏好域模拟应用重启，并收集烟花播放调用。
+        func makeController() -> UsageNotificationController {
+            UsageNotificationController(defaults: defaults, playConfetti: { _, type in fireworks.append(type) })
+        }
+
+        var controller = makeController()
+        let start = Date(timeIntervalSince1970: 10_000)
+
+        /// 送入同一轮刷新的两种额度，并指定处理时间以验证冷却边界。
+        func refresh(after seconds: TimeInterval, codex: Double, gemini: Double, resetsAt: Int) {
+            let now = start.addingTimeInterval(seconds)
+            let rateLimits = RateLimitSnapshot(
+                limitId: "codex", limitName: nil,
+                primary: RateLimitWindow(usedPercent: (1 - codex) * 100, windowDurationMins: 300, resetsAt: resetsAt),
+                secondary: nil, credits: nil, planType: nil, rateLimitReachedType: nil
+            )
+            let geminiModels = GeminiModelsSnapshot(
+                fetchedAt: now,
+                source: .geminiMacCLI,
+                groups: [GeminiQuotaGroup(id: "gemini-models", title: "Gemini Models", windows: [
+                    GeminiQuotaWindow(
+                        bucketId: "gemini-weekly", title: "7 天", remainingFraction: gemini,
+                        resetsAt: Date(timeIntervalSince1970: Double(resetsAt))
+                    )
+                ])]
+            )
+            controller.process(UsageSnapshot(fetchedAt: now, rateLimits: rateLimits, geminiModels: geminiModels), now: now) {
+                notifications.append(contentsOf: $0)
+            }
+        }
+
+        let codexReminder = UsageNotificationEvent.reset(provider: .codex, windowTitle: "5 小时")
+        let geminiReminder = UsageNotificationEvent.reset(provider: .antigravity, windowTitle: "Gemini Models · 7 天")
+        refresh(after: 0, codex: 0.02, gemini: 0.36, resetsAt: 30_000)
+        refresh(after: 10, codex: 1, gemini: 0.36, resetsAt: 31_000)
+        XCTAssertEqual(notifications, [codexReminder])
+        XCTAssertEqual(fireworks, [.session])
+
+        controller = makeController()
+        refresh(after: 20, codex: 0.02, gemini: 0.36, resetsAt: 31_000)
+        refresh(after: 120, codex: 1, gemini: 1, resetsAt: 32_000)
+        XCTAssertEqual(notifications, [codexReminder, geminiReminder])
+        XCTAssertEqual(fireworks, [.session, .weekly])
+
+        refresh(after: 3_608, codex: 0.02, gemini: 0.36, resetsAt: 32_000)
+        refresh(after: 3_609, codex: 1, gemini: 1, resetsAt: 33_000)
+        refresh(after: 3_610, codex: 1, gemini: 1, resetsAt: 33_000)
+        XCTAssertEqual(notifications, [codexReminder, geminiReminder])
+        XCTAssertEqual(fireworks, [.session, .weekly])
+
+        refresh(after: 3_610, codex: 0.02, gemini: 0.36, resetsAt: 33_000)
+        refresh(after: 3_610, codex: 1, gemini: 1, resetsAt: 34_000)
+        XCTAssertEqual(notifications, [codexReminder, geminiReminder, codexReminder])
+        XCTAssertEqual(fireworks, [.session, .weekly, .session])
+
+        refresh(after: 7_209, codex: 0.02, gemini: 0.36, resetsAt: 34_000)
+        refresh(after: 7_210, codex: 1, gemini: 1, resetsAt: 35_000)
+        XCTAssertEqual(notifications, [codexReminder, geminiReminder, codexReminder, codexReminder, geminiReminder])
+        XCTAssertEqual(fireworks, [.session, .weekly, .session, .session, .weekly])
+    }
+
+    /// 验证新来源可直接提交事件，启用规则由来源提供，改名后仍使用原来的冷却时间。
+    func testResetRemindersAcceptNewProviderIDs() {
+        let suiteName = "UsageViewModelTests.NewResetProvider.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set(UsageResetCelebrationOption.session.rawValue, forKey: UsageCelebrationPreferenceKeys.resetOption)
+        let provider = UsageNotificationProvider(id: "test-source", title: "扩展来源") {
+            $0.bool(forKey: "test-source.enabled")
+        }
+        let settings = UsageNotificationSettings(notifiesWhenReset: true)
+        let reset = UsageResetEvent(kind: .session, windowTitle: "5 小时")
+        let start = Date(timeIntervalSince1970: 10_000)
+        defaults.set(start, forKey: "celebrations.resetDetectorStates.lastReminderAt.codex.v1")
+        var fireworks: [UsageResetCelebrationOption] = []
+        let controller = UsageNotificationController(defaults: defaults, playConfetti: { _, type in fireworks.append(type) })
+
+        XCTAssertTrue(controller.resetReminders(
+            for: [(.codex, [reset]), (provider, [reset])], settings: settings, now: start
+        ).isEmpty)
+        XCTAssertTrue(fireworks.isEmpty)
+
+        defaults.set(true, forKey: "test-source.enabled")
+        let first = controller.resetReminders(
+            for: [(.codex, [reset]), (provider, [reset])], settings: settings, now: start
+        )
+        XCTAssertEqual(first.map(\.provider.id), [provider.id])
+
+        let renamed = UsageNotificationProvider(id: provider.id, title: "新名称")
+        let next = UsageNotificationProvider(id: "next-source", title: "新名称")
+        let second = controller.resetReminders(
+            for: [(renamed, [reset]), (next, [reset])], settings: settings, now: start.addingTimeInterval(60)
+        )
+        XCTAssertEqual(second.map(\.provider.id), [next.id])
+        XCTAssertEqual(fireworks, [.session, .session])
+    }
+
     /// 验证 Antigravity 总开关关闭时即使收到旧快照，也不生成通知或彩带事件。
     func testDisabledAntigravityProducesNoNotificationsOrConfetti() {
         let suiteName = "UsageViewModelTests.DisabledAntigravity.\(UUID().uuidString)"
@@ -478,7 +586,12 @@ final class UsageViewModelTests: XCTestCase {
             ]
         )
         var playedConfetti: [UsageResetCelebrationOption] = []
-        let controller = UsageNotificationController(defaults: defaults) { playedConfetti.append($0) }
+        var discardedProviders: [UsageNotificationProvider] = []
+        let controller = UsageNotificationController(
+            defaults: defaults,
+            discardConfetti: { discardedProviders.append($0) },
+            playConfetti: { _, type in playedConfetti.append(type) }
+        )
         controller.seed(with: UsageSnapshot(
             fetchedAt: previous.fetchedAt,
             rateLimits: Self.emptyRateLimits(),
@@ -493,6 +606,8 @@ final class UsageViewModelTests: XCTestCase {
 
         XCTAssertTrue(notificationEvents.isEmpty)
         XCTAssertTrue(playedConfetti.isEmpty)
+        XCTAssertFalse(discardedProviders.isEmpty)
+        XCTAssertTrue(discardedProviders.allSatisfy { $0 == .antigravity })
 
         defaults.set(true, forKey: GeminiModelsPreferenceKeys.isEnabled)
         let reenabledEvents = controller.process(UsageSnapshot(
@@ -639,8 +754,8 @@ final class UsageViewModelTests: XCTestCase {
         XCTAssertTrue(settingsSource.contains("@preconcurrency SPUStandardUserDriverDelegate"))
         XCTAssertFalse(settingsSource.contains("@MainActor SPUStandardUserDriverDelegate"))
         XCTAssertTrue(usageSource.contains("center.getNotificationSettings"))
-        XCTAssertTrue(usageSource.contains("private nonisolated static func enqueueNotifications"))
-        XCTAssertTrue(usageSource.contains("Self.enqueueNotifications(events)"))
+        XCTAssertTrue(usageSource.contains("private nonisolated static func checkNotificationAuthorization"))
+        XCTAssertTrue(usageSource.contains("enqueueNotifications(events)"))
         XCTAssertTrue(usageSource.contains("@preconcurrency import UserNotifications"))
         XCTAssertFalse(usageSource.contains("await center.notificationSettings()"))
     }
@@ -2919,6 +3034,21 @@ final class UsageViewModelTests: XCTestCase {
                 [.secondary, .paceDelta]
             ]
         )
+    }
+
+    /// 旧布局中的 Gemini 网页项目可被略过，其余来源、堆叠与配置原文都保持可读。
+    func testMenuBarLayoutStoreSkipsRetiredGeminiWebItems() {
+        let name = "CodexMeterTests.retiredGeminiWeb.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: name)!
+        defer { defaults.removePersistentDomain(forName: name) }
+        let saved = Data(#"{"items":[["geminiAppIcon"],["openCodeGoIcon"],["geminiAppPrimary","primary"],["geminiAppPrimary","geminiAppSecondary"],["geminiIcon"],["geminiPrimary","geminiSecondary"],[]]}"#.utf8)
+        defaults.set(saved, forKey: MenuBarPreferenceKeys.layout)
+
+        XCTAssertEqual(MenuBarLayoutStore.load(defaults: defaults).items, [
+            [.openCodeGoIcon], [.primary], [.geminiIcon], [.geminiPrimary, .geminiSecondary],
+            [.stackPlaceholder, .stackPlaceholder]
+        ])
+        XCTAssertEqual(defaults.data(forKey: MenuBarPreferenceKeys.layout), saved)
     }
 
     /// 回归真实删除路径：保存后反复读取、重新创建偏好实例，都保持用户删除与排序后的供应商布局。

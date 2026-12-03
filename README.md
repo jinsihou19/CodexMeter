@@ -70,7 +70,7 @@ CodexMeter 以只读方式读取当前 `CODEX_HOME` 下的 Codex 状态库、会
 - 可选启用 Antigravity，选择全部模型或指定模型配额组。
 - 支持在下拉面板和菜单栏分别显示 Antigravity 配额。
 - 5 小时窗口优先用于菜单栏摘要和紧张窗口判断。
-- 配额优先读取正在运行的本地 Antigravity 服务；本地服务不可用时才尝试已保存的 Google OAuth 配置。
+- 配额依次读取运行中的 Antigravity、本机独立安装的 `agy`、Gemini Mac 自带的 `agy` 和已有 Google OAuth 配置。独立 CLI 优先在 `~/.local/bin/agy` 查找，也支持已加入 `PATH` 的安装。CLI 复用本机已有登录读取 5 小时和每周额度，读数和数据来源统一显示在“设置 → Antigravity”。
 
 ### OpenCode Go
 
@@ -125,7 +125,7 @@ CODEX_PUBLISH_RELEASE=0 CODEX_INSTALL_LOCAL=1 bash script/package_release.sh
 
 - Codex 额度从 `CODEX_HOME/auth.json` 或 `~/.codex/auth.json` 读取现有登录状态；应用不会替你登录，也不会保存认证 token 副本。
 - 本机统计需要当前用户可以读取 Codex 状态库；数据库不存在或 schema 不兼容时，网络额度仍可正常使用。
-- Antigravity 为可选功能；开启后会优先探测本地服务，必要时再使用已有 Google OAuth 配置。
+- 在“设置 → Antigravity”启用可选的模型额度读取，采集方式见 [Antigravity](#antigravity)。
 - 活动样式默认为“无”。在“设置 → 菜单栏”选择其他活动样式后，未安装时可点击“活动钩子”右侧的“安装”；安装完成后显示“已安装”和信任说明。无需 Python、复制脚本或手动启动服务，所有本机项目通用。
 
 ### 标识迁移
@@ -166,7 +166,6 @@ Astra 支持缓存读取、缓存写入、272K 输入阈值和日志明确记录
 ### 其他网络数据
 
 - Codex Radar 读取 <https://codexradar.com/data/codex-four-task-summary.json>，直接展示官网发布的四题加权总分，满分 150。此来源为单批次快照，使用独立缓存隔离此前的评分基准。
-- Antigravity 额度优先读取本地服务；本地服务不可用时才尝试已有 Google OAuth 配置。
 - 活动 Hook 写入状态及有界的公司活动元数据，不包含 prompt、transcript 正文、原始命令参数或工具输出。
 
 ## 自动更新

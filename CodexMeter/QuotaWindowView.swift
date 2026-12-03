@@ -20,13 +20,19 @@ struct GeminiModelsSection: View {
     let errorMessage: String?
     let formatter: UsageFormatter
     let resetTimeDisplayStyle: ResetTimeDisplayStyle
+    var showsExpandedHeader: Bool = false
     let onPaceMarkerHoverChange: (String?, Bool) -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let hasRefreshError = errorMessage?.isEmpty == false
+        return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Label {
-                    Text(AppLocalization.string("Antigravity"))
+                    Text(
+                        showsExpandedHeader
+                            ? (AppLocalization.usesEnglish() ? "Antigravity Quota" : "Antigravity 配额")
+                            : AppLocalization.string("Antigravity")
+                    )
                 } icon: {
                     Image("AntigravityIcon")
                         .resizable()
@@ -34,10 +40,16 @@ struct GeminiModelsSection: View {
                         .scaledToFit()
                         .frame(width: 14, height: 14)
                 }
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(showsExpandedHeader ? .primary : .secondary)
                 Spacer(minLength: 8)
-                if let accountEmail = snapshot?.accountEmail, !accountEmail.isEmpty {
+                if showsExpandedHeader, let snapshot {
+                    Text(quotaSourceSubtitle(for: snapshot, isRetainedCache: hasRefreshError))
+                        .font(.caption2)
+                        .foregroundStyle(hasRefreshError ? .orange : .secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                } else if !showsExpandedHeader, let accountEmail = snapshot?.accountEmail, !accountEmail.isEmpty {
                     Text(accountEmail)
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(.secondary)
@@ -47,19 +59,29 @@ struct GeminiModelsSection: View {
             }
 
             if let snapshot {
-                ForEach(visibleGroups(snapshot)) { group in
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(group.title)
-                            .font(.caption.weight(.semibold))
-                        ForEach(group.windows) { window in
-                            geminiWindow(window)
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(visibleGroups(snapshot)) { group in
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(group.title)
+                                .font(.caption.weight(.semibold))
+                            ForEach(group.windows) { window in
+                                geminiWindow(window)
+                            }
                         }
                     }
+                    if visibleGroups(snapshot).isEmpty {
+                        Text(AppLocalization.string("当前模型没有可用配额窗口。"))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
                 }
-                if visibleGroups(snapshot).isEmpty {
-                    Text(AppLocalization.string("当前模型没有可用配额窗口。"))
+                .opacity(hasRefreshError ? 0.66 : 1)
+
+                if let errorMessage, !errorMessage.isEmpty {
+                    Label(errorMessage, systemImage: "exclamationmark.triangle")
                         .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             } else if let errorMessage, !errorMessage.isEmpty {
                 Label(errorMessage, systemImage: "exclamationmark.triangle")
@@ -114,9 +136,32 @@ struct GeminiModelsSection: View {
             }
         }
         guard let resetDescription = window.resetDescription, !resetDescription.isEmpty else {
-            return nil
+            return AppLocalization.usesEnglish() ? "Unknown" : "未知"
         }
         return resetDescription
+    }
+
+    /// 拼装独立页签中显示的来源与更新时间副标题；刷新失败保留旧快照时标明缓存状态。
+    private func quotaSourceSubtitle(for snapshot: GeminiModelsSnapshot, isRetainedCache: Bool = false) -> String {
+        let clock = AntigravityUsageTextFormatter.shortClock(snapshot.fetchedAt)
+        if isRetainedCache {
+            return AppLocalization.usesEnglish()
+                ? "Cached · \(clock)"
+                : "保留缓存 · 更新于 \(clock)"
+        }
+        let sourceText: String = switch snapshot.source {
+        case .antigravityLocal:
+            AppLocalization.usesEnglish() ? "Local Service" : "本地服务实时额度"
+        case .antigravityCLI, .geminiMacCLI:
+            AppLocalization.usesEnglish() ? "CLI Live Quota" : "CLI 实时额度"
+        case .googleOAuth:
+            AppLocalization.usesEnglish() ? "Google OAuth" : "Google OAuth 额度"
+        case .unknown:
+            AppLocalization.usesEnglish() ? "Live Quota" : "实时额度"
+        }
+        return AppLocalization.usesEnglish()
+            ? "\(sourceText) · Updated \(clock)"
+            : "\(sourceText) · 更新于 \(clock)"
     }
 }
 

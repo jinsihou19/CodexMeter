@@ -1,3 +1,4 @@
+// 主应用与小组件共用的用量模型和持久化格式。
 import Foundation
 
 /// 将原始剩余百分比统一转换成界面文本；大于零但不足 1% 时明确显示为小于 1%。
@@ -438,14 +439,21 @@ public struct GeminiQuotaGroup: Codable, Equatable, Identifiable, Sendable {
     }
 }
 
-/// 标记 Gemini 配额的实际来源，便于在界面上区分本地 Antigravity 和远端 OAuth。
+/// 标记 Antigravity 配额的实际来源，区分本机服务、两种 CLI 安装方式和远端 OAuth。
 public enum GeminiModelsUsageSource: String, Codable, Equatable, Sendable {
     case antigravityLocal = "antigravity-local"
+    case antigravityCLI = "antigravity-cli"
+    case geminiMacCLI = "gemini-mac-cli"
     case googleOAuth = "google-oauth"
+    case unknown
 }
 
-/// 保存一次 Gemini Models 配额读取结果；旧版本快照没有该字段时会自然解码为 nil。
+/// 保存 Antigravity 配额，兼容旧版来源字段，并在来源未知时保留额度窗口。
 public struct GeminiModelsSnapshot: Codable, Equatable, Sendable {
+    private enum CodingKeys: String, CodingKey {
+        case fetchedAt, source, sourceDetail, accountEmail, planName, groups
+    }
+
     public let fetchedAt: Date
     public let source: GeminiModelsUsageSource
     public let accountEmail: String?
@@ -466,6 +474,32 @@ public struct GeminiModelsSnapshot: Codable, Equatable, Sendable {
         self.groups = groups
     }
 
+    /// 优先读取详细来源，无法识别时回退到兼容来源；额度分组和采集时间必须有效。
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        fetchedAt = try container.decode(Date.self, forKey: .fetchedAt)
+        source = (try? container.decode(GeminiModelsUsageSource.self, forKey: .sourceDetail))
+            ?? (try? container.decode(GeminiModelsUsageSource.self, forKey: .source))
+            ?? .unknown
+        accountEmail = try? container.decode(String.self, forKey: .accountEmail)
+        planName = try? container.decode(String.self, forKey: .planName)
+        groups = try container.decode([GeminiQuotaGroup].self, forKey: .groups)
+    }
+
+    /// 原有字段只写旧版已支持的来源；用可忽略的附加字段保留新版来源和未知状态。
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        let compatibleSource: GeminiModelsUsageSource = source == .googleOAuth ? .googleOAuth : .antigravityLocal
+        try container.encode(fetchedAt, forKey: .fetchedAt)
+        try container.encode(compatibleSource, forKey: .source)
+        if source != compatibleSource {
+            try container.encode(source, forKey: .sourceDetail)
+        }
+        try container.encodeIfPresent(accountEmail, forKey: .accountEmail)
+        try container.encodeIfPresent(planName, forKey: .planName)
+        try container.encode(groups, forKey: .groups)
+    }
+
     public var hasUsableQuota: Bool {
         groups.contains { group in
             group.windows.contains { $0.remainingPercent != nil }
@@ -473,7 +507,12 @@ public struct GeminiModelsSnapshot: Codable, Equatable, Sendable {
     }
 }
 
+/// 缓存必需的 Codex 额度，以及可以独立解码和丢弃的账户、统计与其他来源数据。
 public struct UsageSnapshot: Codable, Equatable, Sendable {
+    private enum CodingKeys: String, CodingKey {
+        case fetchedAt, rateLimits, account, profileStats, resetCredits, localCodexUsage, geminiModels
+    }
+
     public let fetchedAt: Date
     public let rateLimits: RateLimitSnapshot
     public let account: CodexAccountSnapshot?
@@ -498,6 +537,18 @@ public struct UsageSnapshot: Codable, Equatable, Sendable {
         self.resetCredits = resetCredits
         self.localCodexUsage = localCodexUsage
         self.geminiModels = geminiModels
+    }
+
+    /// 核心缓存无效时继续报错，单个可选数据块格式不兼容时不影响其他内容。
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        fetchedAt = try container.decode(Date.self, forKey: .fetchedAt)
+        rateLimits = try container.decode(RateLimitSnapshot.self, forKey: .rateLimits)
+        account = try? container.decode(CodexAccountSnapshot.self, forKey: .account)
+        profileStats = try? container.decode(CodexProfileStats.self, forKey: .profileStats)
+        resetCredits = try? container.decode(ResetCreditsSnapshot.self, forKey: .resetCredits)
+        localCodexUsage = try? container.decode(LocalCodexUsageSummary.self, forKey: .localCodexUsage)
+        geminiModels = try? container.decode(GeminiModelsSnapshot.self, forKey: .geminiModels)
     }
 
     public var accountEmail: String? {

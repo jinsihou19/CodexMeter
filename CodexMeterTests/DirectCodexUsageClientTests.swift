@@ -1,6 +1,66 @@
 import XCTest
 @testable import CodexMeterShared
 
+extension DirectCodexUsageClientTests {
+    /// CLI 桶按固定周期映射，保留真实零额度和时间，忽略布尔值及禁用额度。
+    func testGeminiMacStatusLineMapsMeasuredWindows() throws {
+        let measuredAt = Date(timeIntervalSince1970: 1_795_575_000)
+        let data = Data(#"{"gemini-5h":{"remaining_fraction":0.3833,"reset_in_seconds":600},"gemini-weekly":{"remaining_fraction":0.8383,"reset_time":"2026-12-02T03:20:31.123Z"},"3p-5h":{"remaining_fraction":false},"3p-weekly":{"remaining_fraction":1,"disabled":true}}"#.utf8)
+        let snapshot = try XCTUnwrap(AntigravityCLIQuota.parse(data, fetchedAt: measuredAt, source: .geminiMacCLI))
+        let group = try XCTUnwrap(snapshot.groups.first)
+        XCTAssertEqual(snapshot.source, .geminiMacCLI)
+        XCTAssertEqual(snapshot.fetchedAt, measuredAt)
+        XCTAssertEqual(snapshot.groups.count, 1)
+        XCTAssertEqual(group.id, "gemini-models")
+        XCTAssertEqual(group.windows.map(\.bucketId), ["gemini-5h", "gemini-weekly"])
+        XCTAssertEqual(group.windows.map(\.remainingFraction), [0.3833, 0.8383])
+        XCTAssertEqual(group.windows.map { $0.rateLimitWindow?.windowDurationMins }, [300, 10_080])
+        XCTAssertEqual(group.windows.first?.resetsAt, measuredAt.addingTimeInterval(600))
+        XCTAssertNotNil(group.windows.last?.resetsAt)
+        let free = Data(#"{"gemini-weekly":{"remaining_fraction":0}}"#.utf8)
+        let standalone = AntigravityCLIQuota.parse(free, fetchedAt: measuredAt, source: .antigravityCLI)
+        XCTAssertEqual(standalone?.source, .antigravityCLI)
+        XCTAssertEqual(standalone?.groups.first?.windows.map(\.remainingPercent), [0])
+    }
+
+    /// 验证桌面进程没有登录 Shell 的 PATH 时仍能发现官方安装位置，也能使用 PATH 中的其他安装。
+    func testAntigravityCLIUsesDefaultInstallPathAndPATH() throws {
+        let files = FileManager.default
+        let home = files.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? files.removeItem(at: home) }
+        let defaultDirectory = home.appendingPathComponent(".local/bin", isDirectory: true)
+        let customDirectory = home.appendingPathComponent("tools", isDirectory: true)
+        try files.createDirectory(at: defaultDirectory, withIntermediateDirectories: true)
+        try files.createDirectory(at: customDirectory, withIntermediateDirectories: true)
+        let custom = customDirectory.appendingPathComponent("agy")
+        let installed = defaultDirectory.appendingPathComponent("agy")
+        let environment = ["PATH": customDirectory.path]
+        XCTAssertTrue(files.createFile(atPath: custom.path, contents: Data(), attributes: [.posixPermissions: 0o700]))
+        XCTAssertEqual(AntigravityCLIQuota.standaloneExecutable(homeDirectory: home, environment: environment), custom)
+        XCTAssertTrue(files.createFile(atPath: installed.path, contents: Data(), attributes: [.posixPermissions: 0o600]))
+        XCTAssertEqual(AntigravityCLIQuota.standaloneExecutable(homeDirectory: home, environment: environment), custom)
+        try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: installed.path)
+        XCTAssertEqual(AntigravityCLIQuota.standaloneExecutable(homeDirectory: home, environment: [:]), installed)
+        XCTAssertEqual(AntigravityCLIQuota.standaloneExecutable(homeDirectory: home, environment: environment), installed)
+    }
+
+    /// 显式启用时直接读取已登录的 agy，验证独立 CLI 路径和两档配额。
+    func testLiveAntigravityCLIStatusLineWhenOptedIn() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard environment["CODEX_USAGE_RUN_AGY_INTEGRATION"] == "1" else {
+            throw XCTSkip("未开启 Antigravity CLI 集成测试")
+        }
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let standalone = AntigravityCLIQuota.standaloneExecutable(homeDirectory: home, environment: environment)
+        let result = try await AntigravityCLIQuota.fetchIfInstalled(homeDirectory: home, environment: environment)
+        let snapshot = try XCTUnwrap(result)
+        XCTAssertEqual(snapshot.source, standalone == nil ? .geminiMacCLI : .antigravityCLI)
+        let group = try XCTUnwrap(snapshot.groups.first { $0.id == "gemini-models" })
+        XCTAssertEqual(group.windows.map(\.bucketId), ["gemini-5h", "gemini-weekly"])
+        XCTAssertTrue(group.windows.allSatisfy { $0.remainingFraction != nil && $0.resetsAt != nil })
+    }
+}
+
 final class DirectCodexUsageClientTests: XCTestCase {
     /// 仅在显式开启时探测当前机器的 Antigravity，验证真实本地服务链路而不让普通测试依赖用户环境。
     func testLiveAntigravityGeminiQuotaWhenOptedIn() async throws {

@@ -278,6 +278,10 @@ public enum MenuBarLayoutToken: String, CaseIterable, Codable, Equatable, Identi
 
 /// 菜单栏布局的持久化模型；外层项目横向排列，项目内部最多上下堆叠两项。
 public struct MenuBarLayout: Codable, Equatable, Sendable {
+    private enum CodingKeys: String, CodingKey {
+        case items
+    }
+
     public static let defaultStacked = MenuBarLayout(items: [
         [.icon],
         [.paceRemaining, .paceDelta],
@@ -298,6 +302,24 @@ public struct MenuBarLayout: Codable, Equatable, Sendable {
 
     /// 菜单栏中的横向项目；每个内层数组代表一个项目的上下堆叠内容。
     public var items: [[MenuBarLayoutToken]]
+
+    /// 跳过旧布局里的 Gemini 网页额度项，保留其他项目和用户留下的空槽；其余未知值仍视为无效。
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let rawItems = try container.decode([[String]].self, forKey: .items)
+        let retiredTokens: Set<String> = ["geminiAppIcon", "geminiAppPrimary", "geminiAppSecondary"]
+        items = try rawItems.compactMap { item in
+            let retained = item.filter { !retiredTokens.contains($0) }
+            guard !retained.isEmpty || item.isEmpty else { return nil }
+            return try retained.map { value in
+                guard let token = MenuBarLayoutToken(rawValue: value) else {
+                    throw DecodingError.dataCorruptedError(forKey: .items, in: container,
+                                                           debugDescription: "未知的菜单栏布局项目：\(value)")
+                }
+                return token
+            }
+        }
+    }
 
     /// 归一化外部或旧版本数据，确保图标独立、堆叠不超过两项且不会撑破状态栏。
     public init(items: [[MenuBarLayoutToken]]) {
@@ -862,6 +884,9 @@ public enum AppLocalization {
         "Google AI Pro": "Google AI Pro",
         "Gemini Models": "Gemini Models",
         "启用 Antigravity": "Enable Antigravity",
+        "独立 Antigravity CLI": "Standalone Antigravity CLI",
+        "Gemini Mac 内置 agy": "agy bundled with Gemini for Mac",
+        "Antigravity 本地服务": "Local Antigravity service",
         "以独立配置显示 Antigravity 模型配额。": "Show Antigravity model quota as an independent configuration.",
         "模型配额组": "Model Quota Group",
         "选择菜单和下拉面板展示的配额模型组。": "Choose the quota model group shown in the menu bar and popover.",
@@ -872,7 +897,7 @@ public enum AppLocalization {
         "全部模型": "All Models",
         "Claude and GPT models": "Claude and GPT models",
         "独立配置": "Independent Configuration",
-        "配额优先读取正在运行的 Antigravity，本地服务不可用时尝试已保存的 Google OAuth。": "Quotas are read from the running Antigravity local service first, then saved Google OAuth credentials.",
+        "配额依次读取正在运行的 Antigravity、本机独立安装的 agy、Gemini Mac 自带的 agy 和已保存的 Google OAuth。": "Quota sources are checked in order: the running Antigravity app, the standalone agy CLI, the agy bundled with Gemini for Mac, and saved Google OAuth credentials.",
         "当前模型没有可用配额窗口。": "No quota window is available for the selected model.",
         "等待 Antigravity 配额刷新。": "Waiting for the Antigravity quota refresh.",
         "通知": "Notifications",

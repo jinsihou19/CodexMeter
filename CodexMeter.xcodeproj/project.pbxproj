@@ -101,6 +101,15 @@
 		A20000000000000000000002 /* OpenCodeGoViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000001 /* OpenCodeGoViews.swift */; };
 		A20000000000000000000003 /* OpenCodeGoViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000001 /* OpenCodeGoViews.swift */; };
 		A30000000000000000000003 /* OpenCodeGoTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A30000000000000000000001 /* OpenCodeGoTests.swift */; };
+		A71000000000000000000002 /* AntigravityCLIQuota.swift in Sources */ = {isa = PBXBuildFile; fileRef = A71000000000000000000001 /* AntigravityCLIQuota.swift */; };
+		A71000000000000000000003 /* AntigravityCLIQuota.swift in Sources */ = {isa = PBXBuildFile; fileRef = A71000000000000000000001 /* AntigravityCLIQuota.swift */; };
+		A72000000000000000000002 /* LocalAntigravityPricing.swift in Sources */ = {isa = PBXBuildFile; fileRef = A72000000000000000000001 /* LocalAntigravityPricing.swift */; };
+		A72000000000000000000003 /* LocalAntigravityPricing.swift in Sources */ = {isa = PBXBuildFile; fileRef = A72000000000000000000001 /* LocalAntigravityPricing.swift */; };
+		A73000000000000000000002 /* LocalAntigravityUsageReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = A73000000000000000000001 /* LocalAntigravityUsageReader.swift */; };
+		A73000000000000000000003 /* LocalAntigravityUsageReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = A73000000000000000000001 /* LocalAntigravityUsageReader.swift */; };
+		A74000000000000000000002 /* AntigravityPopoverViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A74000000000000000000001 /* AntigravityPopoverViews.swift */; };
+		A74000000000000000000003 /* AntigravityPopoverViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A74000000000000000000001 /* AntigravityPopoverViews.swift */; };
+		A75000000000000000000003 /* LocalAntigravityUsageTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A75000000000000000000001 /* LocalAntigravityUsageTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -234,6 +243,11 @@
 		A10000000000000000000001 /* OpenCodeGo.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OpenCodeGo.swift; sourceTree = "<group>"; };
 		A20000000000000000000001 /* OpenCodeGoViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OpenCodeGoViews.swift; sourceTree = "<group>"; };
 		A30000000000000000000001 /* OpenCodeGoTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OpenCodeGoTests.swift; sourceTree = "<group>"; };
+		A71000000000000000000001 /* AntigravityCLIQuota.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AntigravityCLIQuota.swift; sourceTree = "<group>"; };
+		A72000000000000000000001 /* LocalAntigravityPricing.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalAntigravityPricing.swift; sourceTree = "<group>"; };
+		A73000000000000000000001 /* LocalAntigravityUsageReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalAntigravityUsageReader.swift; sourceTree = "<group>"; };
+		A74000000000000000000001 /* AntigravityPopoverViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AntigravityPopoverViews.swift; sourceTree = "<group>"; };
+		A75000000000000000000001 /* LocalAntigravityUsageTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalAntigravityUsageTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -314,6 +328,7 @@
 				100000000000000000001006 /* CodexRadarTests.swift */,
 				A30000000000000000000001 /* OpenCodeGoTests.swift */,
 				300000000000000000000003 /* LocalCodexUsageReaderTests.swift */,
+				A75000000000000000000001 /* LocalAntigravityUsageTests.swift */,
                 A62000000000000000000004 /* CodexDashboardTests.swift */,
 				10000000000000000000002E /* Info.plist */,
 			);
@@ -354,6 +369,10 @@
 				A20000000000000000000001 /* OpenCodeGoViews.swift */,
 				A40000000000000000000001 /* QuotaWindowView.swift */,
 				A10000000000000000000001 /* OpenCodeGo.swift */,
+				A71000000000000000000001 /* AntigravityCLIQuota.swift */,
+				A72000000000000000000001 /* LocalAntigravityPricing.swift */,
+				A73000000000000000000001 /* LocalAntigravityUsageReader.swift */,
+				A74000000000000000000001 /* AntigravityPopoverViews.swift */,
 				100000000000000000001020 /* MenuBarPopoverLayout.swift */,
 				10000000000000000000001C /* MenuBarView.swift */,
 				100000000000000000001005 /* CodexRadarView.swift */,
@@ -630,6 +649,11 @@
 				100000000000000000000D0A /* SettingsControls.swift in Sources */,
 				100000000000000000001016 /* CodexRadarTests.swift in Sources */,
 				A30000000000000000000003 /* OpenCodeGoTests.swift in Sources */,
+				A71000000000000000000003 /* AntigravityCLIQuota.swift in Sources */,
+				A72000000000000000000003 /* LocalAntigravityPricing.swift in Sources */,
+				A73000000000000000000003 /* LocalAntigravityUsageReader.swift in Sources */,
+				A74000000000000000000003 /* AntigravityPopoverViews.swift in Sources */,
+				A75000000000000000000003 /* LocalAntigravityUsageTests.swift in Sources */,
 				A20000000000000000000003 /* OpenCodeGoViews.swift in Sources */,
 				A40000000000000000000003 /* QuotaWindowView.swift in Sources */,
 				A10000000000000000000003 /* OpenCodeGo.swift in Sources */,
@@ -662,6 +686,10 @@
 				A20000000000000000000002 /* OpenCodeGoViews.swift in Sources */,
 				A40000000000000000000002 /* QuotaWindowView.swift in Sources */,
 				A10000000000000000000002 /* OpenCodeGo.swift in Sources */,
+				A71000000000000000000002 /* AntigravityCLIQuota.swift in Sources */,
+				A72000000000000000000002 /* LocalAntigravityPricing.swift in Sources */,
+				A73000000000000000000002 /* LocalAntigravityUsageReader.swift in Sources */,
+				A74000000000000000000002 /* AntigravityPopoverViews.swift in Sources */,
 				100000000000000000001021 /* MenuBarPopoverLayout.swift in Sources */,
 				10000000000000000000000D /* MenuBarView.swift in Sources */,
 				100000000000000000001015 /* CodexRadarView.swift in Sources */,

@@ -1104,30 +1104,42 @@ struct AntigravityGeminiModelsClient: GeminiModelsUsageFetching, Sendable {
         self.currentDate = currentDate
     }
 
-    /// 优先探测正在运行的 Antigravity；本地服务不可用时再读取保存的 OAuth 文件。
+    /// 依次读取运行中的 Antigravity、独立或随附 agy，以及已保存的 OAuth 配额。
     func fetchGeminiModels() async throws -> GeminiModelsSnapshot {
         do {
             return try await fetchLocalSnapshot()
         } catch let localError {
+            try Task.checkCancellation()
+            var lastLocalError = localError
+            do {
+                if let snapshot = try await AntigravityCLIQuota.fetchIfInstalled(
+                    homeDirectory: homeDirectory, environment: environment
+                ) {
+                    return snapshot
+                }
+            } catch {
+                try Task.checkCancellation()
+                lastLocalError = error
+            }
             do {
                 return try await fetchOAuthSnapshot()
             } catch let oauthError as GeminiModelsUsageClientError {
                 let action: String
                 if case .credentialsUnavailable = oauthError {
-                    action = "请在终端运行 gemini 完成认证。"
+                    action = "请检查 Antigravity 或 agy 的登录状态。"
                 } else {
                     action = "请检查 Gemini 的登录状态和 OAuth 配置。"
                 }
                 throw GeminiModelsUsageClientError.notAvailable(
                     "未读取到 Antigravity 配额（"
-                        + localError.localizedDescription
+                        + lastLocalError.localizedDescription
                         + "），也没有可用的 Google OAuth 兜底。"
                         + action
                 )
             } catch {
                 throw GeminiModelsUsageClientError.notAvailable(
                     "未读取到 Antigravity 配额（"
-                        + localError.localizedDescription
+                        + lastLocalError.localizedDescription
                         + "），也没有可用的 Google OAuth 兜底。请检查 Gemini 的登录状态和 OAuth 配置。"
                 )
             }

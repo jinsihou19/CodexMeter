@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Security
 
@@ -41,22 +42,43 @@ public struct UsageSnapshotStore: Sendable {
         }
     }
 
+    /// 从主目录和兼容目录恢复最新的可解码快照，允许部分缓存目录不可读。
     public func load() throws -> UsageSnapshot? {
+        try Self.loadNewest(from: uniqueSnapshotURLs())
+    }
+
+    /// 按采集时间挑选快照；采集时间相同时，用写入时间识别 Antigravity 等独立更新的字段。
+    static func loadNewest(from urls: [URL]) throws -> UsageSnapshot? {
         var firstError: Error?
-        for url in uniqueSnapshotURLs() where FileManager.default.fileExists(atPath: url.path) {
+        var newest: (snapshot: UsageSnapshot, modifiedAt: Date)?
+        for url in urls where FileManager.default.fileExists(atPath: url.path) {
             do {
                 let data = try Data(contentsOf: url)
-                return try JSONDecoder().decode(UsageSnapshot.self, from: data)
+                let snapshot = try JSONDecoder().decode(UsageSnapshot.self, from: data)
+                let modifiedAt = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+                    ?? .distantPast
+                if let newest, (snapshot.fetchedAt, modifiedAt) <= (newest.snapshot.fetchedAt, newest.modifiedAt) {
+                    continue
+                }
+                newest = (snapshot, modifiedAt)
             } catch {
                 if firstError == nil {
                     firstError = error
                 }
             }
         }
+        if let newest {
+            return newest.snapshot
+        }
         if let firstError {
             throw firstError
         }
         return nil
+    }
+
+    /// 检查主目录或兼容目录中是否已有落盘快照，用于判断去重发布时是否仍需补写文件。
+    public func hasSavedSnapshot() -> Bool {
+        uniqueSnapshotURLs().contains { FileManager.default.fileExists(atPath: $0.path) }
     }
 
     /// 删除最近一次成功同步的快照；文件不存在时视为已经清理完成，方便设置页重复触发。
@@ -164,5 +186,48 @@ enum AppGroupAccess {
             return false
         }
         return groups.contains(identifier)
+    }
+}
+
+public extension UsageSnapshot {
+    /// 计算忽略顶层采集时间戳后的规范内容摘要，供主应用跳过无实质变化的磁盘重写与 WidgetKit 刷新。
+    func widgetContentFingerprint() -> Data? {
+        let normalizedGemini = geminiModels.map {
+            GeminiModelsSnapshot(
+                fetchedAt: Date(timeIntervalSince1970: 0),
+                source: $0.source,
+                accountEmail: $0.accountEmail,
+                planName: $0.planName,
+                groups: $0.groups
+            )
+        }
+        let normalizedLocal = localCodexUsage.map {
+            LocalCodexUsageSummary(
+                fetchedAt: Date(timeIntervalSince1970: 0),
+                todayTokens: $0.todayTokens,
+                sevenDayTokens: $0.sevenDayTokens,
+                lifetimeTokens: $0.lifetimeTokens,
+                threadCount: $0.threadCount,
+                projects: $0.projects,
+                taskCounts: $0.taskCounts,
+                dailyBuckets: $0.dailyBuckets,
+                monthCost: $0.monthCost,
+                hasIncompleteUsage: $0.hasIncompleteUsage,
+                pricingStatus: $0.pricingStatus
+            )
+        }
+        let normalized = UsageSnapshot(
+            fetchedAt: Date(timeIntervalSince1970: 0),
+            rateLimits: rateLimits,
+            account: account,
+            profileStats: profileStats,
+            resetCredits: resetCredits,
+            localCodexUsage: normalizedLocal,
+            geminiModels: normalizedGemini
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(normalized) else { return nil }
+        return Data(SHA256.hash(data: data))
     }
 }

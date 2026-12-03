@@ -89,12 +89,15 @@ struct MenuBarView: View {
     let onSizeChange: ((CGSize) -> Void)?
     let onColorSchemeChange: ((ColorScheme) -> Void)?
     @State private var activityMode = TokenActivityMode.daily
+    @State private var antigravityPeriod = LocalAntigravityUsagePeriod.thisMonth
+    @State private var antigravityHeatmapMode = LocalUsageHeatmapMode.daily
     @State private var measuredScrollContentHeight: CGFloat = 0
     // 重建后首帧先使用安全的可滚动容器，避免未完成测量的长内容溢出弹窗。
     @State private var usesScrollableContent = true
     @State private var activePaceHelpText: String?
     @State private var popoverColorSchemeOverride: ColorScheme?
     @AppStorage(AppLanguagePreferenceKeys.selectedLanguage, store: MenuBarDisplaySettings.sharedDefaults) private var selectedLanguage = AppLanguage.system.rawValue
+    @AppStorage("popover.selectedTab.v1", store: MenuBarDisplaySettings.sharedDefaults) private var selectedPopoverTabRawValue = MenuBarPopoverTab.codex.rawValue
     private var formatter: UsageFormatter {
         UsageFormatter(language: currentAppLanguage())
     }
@@ -109,6 +112,31 @@ struct MenuBarView: View {
     }
     private var appearanceSettings: SurfaceAppearanceSettings {
         SurfaceAppearanceSettings(defaults: MenuBarDisplaySettings.sharedDefaults)
+    }
+
+    /// 仅在 Antigravity 开启并允许展示于下拉面板时显示顶部双页签，否则保持单视图。
+    private var showsProviderTabs: Bool {
+        geminiSettings.isEnabled && geminiSettings.showsInPopover
+    }
+
+    /// 有顶部供应商页签时扣减页签栏及间距占用的高度，避免内容超出弹窗最大高度导致底部操作栏被裁切。
+    private var effectiveMaximumScrollableContentHeight: CGFloat {
+        let tabBarReservedHeight: CGFloat = showsProviderTabs ? 44 : 0
+        return MenuBarPopoverLayout.maximumScrollableContentHeight - tabBarReservedHeight
+    }
+
+    /// 返回当前实际激活的页签；关闭 Antigravity 时强制回落到 Codex 视图。
+    private var activePopoverTab: MenuBarPopoverTab {
+        guard showsProviderTabs else { return .codex }
+        return MenuBarPopoverTab(rawValue: selectedPopoverTabRawValue) ?? .codex
+    }
+
+    /// 绑定用户切换顶部页签的操作，并同步持久化到共享偏好。
+    private var popoverTabBinding: Binding<MenuBarPopoverTab> {
+        Binding(
+            get: { activePopoverTab },
+            set: { selectedPopoverTabRawValue = $0.rawValue }
+        )
     }
 
     /// 返回弹窗当前实际使用的主题；临时选择优先，其次跟随设置和系统外观。
@@ -162,11 +190,18 @@ struct MenuBarView: View {
         VStack(alignment: .leading, spacing: 6) {
             header
 
+            if showsProviderTabs {
+                MenuBarPopoverTabBar(selection: popoverTabBinding)
+            }
+
             Divider()
 
             contentArea
                 .onPreferenceChange(MenuBarScrollContentHeightPreferenceKey.self) { height in
                     updateMeasuredScrollContentHeight(height)
+                }
+                .onChange(of: showsProviderTabs) { _, _ in
+                    updateMeasuredScrollContentHeight(measuredScrollContentHeight)
                 }
 
             Divider()
@@ -248,17 +283,40 @@ struct MenuBarView: View {
 
     private var header: some View {
         HStack(spacing: 8) {
-            Image(systemName: viewModel.statusSymbolName)
-                .font(.headline)
-                .symbolRenderingMode(.hierarchical)
-            Text("CodexMeter")
-                .font(.headline)
+            if activePopoverTab == .antigravity {
+                Image("AntigravityIcon")
+                    .resizable()
+                    .renderingMode(.template)
+                    .scaledToFit()
+                    .frame(width: 16, height: 16)
+                Text("Antigravity")
+                    .font(.headline)
+            } else {
+                Image(systemName: viewModel.statusSymbolName)
+                    .font(.headline)
+                    .symbolRenderingMode(.hierarchical)
+                Text("CodexMeter")
+                    .font(.headline)
+            }
             Spacer()
             if viewModel.isRefreshing {
                 ProgressView()
                     .controlSize(.small)
             }
-            if let snapshot = viewModel.snapshot {
+            if activePopoverTab == .antigravity {
+                if let email = viewModel.geminiSnapshot?.accountEmail, !email.isEmpty {
+                    VStack(alignment: .trailing, spacing: 2) {
+                        Text(email)
+                            .font(.callout.weight(.medium))
+                        Text(AppLocalization.usesEnglish() ? "Quota account" : "额度账号")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.72)
+                    .frame(maxWidth: 210, alignment: .trailing)
+                }
+            } else if let snapshot = viewModel.snapshot {
                 MenuBarAccountSummary(snapshot: snapshot)
             }
             Button {
@@ -288,7 +346,7 @@ struct MenuBarView: View {
                 scrollContent
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(height: MenuBarPopoverLayout.maximumScrollableContentHeight)
+            .frame(height: effectiveMaximumScrollableContentHeight)
         } else {
             scrollContent
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -325,7 +383,7 @@ struct MenuBarView: View {
                 measuredScrollContentHeight = roundedHeight
             }
 
-            let maximumHeight = MenuBarPopoverLayout.maximumScrollableContentHeight
+            let maximumHeight = effectiveMaximumScrollableContentHeight
             let hysteresis = MenuBarPopoverLayout.scrollOverflowHysteresis
             let shouldUseScrollableContent = hasPreviousMeasurement
                 ? (usesScrollableContent
@@ -346,11 +404,20 @@ struct MenuBarView: View {
 
     private func usageContent(_ snapshot: UsageSnapshot) -> some View {
         let activePopoverSettings = popoverSettings
+        let isShowingRetainedCache = viewModel.errorMessage != nil
         return VStack(alignment: .leading, spacing: 6) {
             HStack {
                 SectionTitle("额度与用量")
                 Spacer()
-                sourceBadge("额度", source: "云端", color: .blue)
+                if isShowingRetainedCache {
+                    sourceBadge(
+                        AppLocalization.usesEnglish() ? "Cached" : "保留缓存",
+                        source: AntigravityUsageTextFormatter.shortClock(snapshot.fetchedAt),
+                        color: .orange
+                    )
+                } else {
+                    sourceBadge("额度", source: "云端", color: .blue)
+                }
             }
 
             QuotaSummaryGrid(
@@ -361,9 +428,11 @@ struct MenuBarView: View {
                 resetTimeDisplayStyle: activePopoverSettings.resetTimeDisplayStyle,
                 onPaceMarkerHoverChange: updateActivePaceHelpText
             )
+            .opacity(isShowingRetainedCache ? 0.66 : 1)
 
             if let credits = snapshot.rateLimits.credits, credits.hasCredits {
                 CreditsBalanceSection(credits: credits)
+                    .opacity(isShowingRetainedCache ? 0.66 : 1)
             }
 
             if activePopoverSettings.showsResetCredits {
@@ -416,8 +485,44 @@ struct MenuBarView: View {
         .foregroundStyle(.secondary)
     }
 
-    /// 按供应商启用与显示偏好汇总独立卡片；Go 不依赖 Codex 快照，隐藏后不占布局。
+    /// 按当前激活页签渲染 Codex 或 Antigravity 内容；关闭 Antigravity 时仅保留原 Codex 面板。
     @ViewBuilder private var scrollContent: some View {
+        if activePopoverTab == .antigravity {
+            antigravityTabContent
+        } else {
+            codexTabContent
+        }
+    }
+
+    /// Antigravity 独立页签：上方展示实时配额，下方展示桌面 + CLI 本机消耗、模型明细与近 7 天趋势。
+    private var antigravityTabContent: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            GeminiModelsSection(
+                geminiSettings: geminiSettings,
+                displaySettings: settings,
+                showsPaceComparison: popoverSettings.showsPaceComparison,
+                snapshot: viewModel.geminiSnapshot,
+                errorMessage: viewModel.geminiErrorMessage,
+                formatter: formatter,
+                resetTimeDisplayStyle: popoverSettings.resetTimeDisplayStyle,
+                showsExpandedHeader: true,
+                onPaceMarkerHoverChange: updateActivePaceHelpText
+            )
+
+            AntigravityLocalUsageSection(
+                snapshot: viewModel.localAntigravityUsage,
+                formatter: formatter,
+                selectedPeriod: $antigravityPeriod,
+                heatmapMode: $antigravityHeatmapMode
+            )
+        }
+        .task {
+            await viewModel.refreshLocalAntigravityUsage()
+        }
+    }
+
+    /// Codex 主页签：保留原有额度、雷达、本机统计与 OpenCode Go 卡片。
+    private var codexTabContent: some View {
         VStack(alignment: .leading, spacing: 6) {
             if let snapshot = viewModel.snapshot {
                 usageContent(snapshot)
@@ -447,19 +552,6 @@ struct MenuBarView: View {
                     store: openCodeGoStore,
                     displaySettings: settings,
                     popoverSettings: popoverSettings,
-                    onPaceMarkerHoverChange: updateActivePaceHelpText
-                )
-            }
-
-            if geminiSettings.isEnabled, geminiSettings.showsInPopover {
-                GeminiModelsSection(
-                    geminiSettings: geminiSettings,
-                    displaySettings: settings,
-                    showsPaceComparison: popoverSettings.showsPaceComparison,
-                    snapshot: viewModel.geminiSnapshot,
-                    errorMessage: viewModel.geminiErrorMessage,
-                    formatter: formatter,
-                    resetTimeDisplayStyle: popoverSettings.resetTimeDisplayStyle,
                     onPaceMarkerHoverChange: updateActivePaceHelpText
                 )
             }
@@ -888,15 +980,13 @@ private struct LocalCodexUsageSection: View {
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
-                Picker("", selection: $heatmapMode) {
-                    ForEach(LocalUsageHeatmapMode.allCases) { mode in
-                        Text(AppLocalization.string(mode.title)).tag(mode)
-                    }
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .controlSize(.small)
-                .tint(CodexMeterChartPalette.primary)
+                SubtleSegmentedControl(
+                    options: LocalUsageHeatmapMode.allCases,
+                    selection: $heatmapMode,
+                    title: { AppLocalization.string($0.title) },
+                    height: 20,
+                    font: .caption2
+                )
                 .frame(width: 132)
             }
 
@@ -1426,15 +1516,13 @@ private struct CodexAnalyticsSection: View {
                 Label(AppLocalization.string("分析"), systemImage: "chart.xyaxis.line")
                     .font(.caption.weight(.semibold))
                 Spacer()
-                Picker("", selection: $mode) {
-                    ForEach(CodexAnalyticsMode.allCases) { item in
-                        Text(AppLocalization.string(item.title)).tag(item)
-                    }
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .controlSize(.small)
-                .tint(CodexMeterChartPalette.primary)
+                SubtleSegmentedControl(
+                    options: CodexAnalyticsMode.allCases,
+                    selection: $mode,
+                    title: { AppLocalization.string($0.title) },
+                    height: 20,
+                    font: .caption2
+                )
                 .frame(width: 132)
             }
 
@@ -1702,15 +1790,13 @@ private struct TokenActivitySection: View {
                 Text(AppLocalization.string("Token 活动"))
                     .font(.caption.weight(.semibold))
                 Spacer()
-                Picker("", selection: $activityMode) {
-                    ForEach(TokenActivityMode.allCases) { mode in
-                        Text(AppLocalization.string(mode.title)).tag(mode)
-                    }
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .controlSize(.small)
-                .tint(CodexMeterChartPalette.primary)
+                SubtleSegmentedControl(
+                    options: TokenActivityMode.allCases,
+                    selection: $activityMode,
+                    title: { AppLocalization.string($0.title) },
+                    height: 20,
+                    font: .caption2
+                )
                 .frame(width: 132)
             }
 

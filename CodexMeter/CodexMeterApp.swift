@@ -2,6 +2,7 @@
 import AppKit
 import Combine
 import CodexMeterShared
+import Darwin
 import QuartzCore
 import Sparkle
 import SwiftUI
@@ -14,27 +15,67 @@ enum CodexMeterMain {
     @MainActor
     /// Hook 调用只写入活动状态后退出；普通启动才创建菜单栏与窗口。
     static func main() {
+        removeAllocatorEnvironmentOverride()
         if CommandLine.arguments.dropFirst().first == CodexActivityHook.argument {
             CodexActivityHook.run()
             return
         }
         let application = NSApplication.shared
+        application.mainMenu = makeMainMenu()
         let delegate = AppDelegate()
         appDelegate = delegate
         application.delegate = delegate
         application.run()
     }
+
+    /// 清除启动期注入给本进程分配器的环境变量，避免透传给 agy、sqlite3 等子进程。
+    static func removeAllocatorEnvironmentOverride() {
+        unsetenv("MallocLargeCache")
+    }
+
+    /// 菜单栏应用也需要注册标准编辑快捷键，由系统将动作交给当前获得焦点的控件。
+    @MainActor
+    private static func makeMainMenu() -> NSMenu {
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+
+        let editItem = NSMenuItem()
+        editItem.submenu = editMenu
+        let mainMenu = NSMenu()
+        // AppKit 把第一项当作应用菜单，编辑菜单必须放在其后。
+        mainMenu.items = [NSMenuItem(), editItem]
+        return mainMenu
+    }
 }
 
-/// 在每块屏幕上展示不抢焦点、可穿透点击的原生彩带粒子层。
+/// 在每块屏幕播放不抢焦点的彩带，并依次播放各额度来源的自动庆祝。
 @MainActor
 final class ScreenConfettiOverlayController {
     private var panels: [NSPanel] = []
     private var dismissalTask: Task<Void, Never>?
+    private var pendingResets: [(provider: UsageNotificationProvider, type: UsageResetCelebrationOption)] = []
 
-    /// 按重置窗口类型播放彩带；已有动画尚未结束时忽略重复触发。
+    /// 接收已通过防抖的自动庆祝，当前动画结束后按收到顺序继续播放。
+    func enqueue(provider: UsageNotificationProvider, resetType: UsageResetCelebrationOption) {
+        guard provider.isEnabled(MenuBarDisplaySettings.sharedDefaults) else { return }
+        guard dismissalTask == nil else {
+            pendingResets.append((provider, resetType))
+            return
+        }
+        play(resetType: resetType)
+    }
+
+    /// 只移除指定来源还未开始的动画，其他来源保持原先顺序。
+    func discardPending(for provider: UsageNotificationProvider) {
+        pendingResets.removeAll { $0.provider == provider }
+    }
+
+    /// 开始一场彩带动画；忙碌时跳过即时预览，由自动庆祝队列安排后续播放。
     func play(resetType: UsageResetCelebrationOption) {
-        guard panels.isEmpty else { return }
+        guard dismissalTask == nil else { return }
         panels = NSScreen.screens.map { screen in
             let panel = ConfettiOverlayPanel(
                 contentRect: screen.frame,
@@ -60,7 +101,13 @@ final class ScreenConfettiOverlayController {
         let dismissalSeconds: Double = resetType == .weekly ? 5 : 3
         dismissalTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(dismissalSeconds))
-            self?.dismiss()
+            guard !Task.isCancelled, let self else { return }
+            self.dismiss()
+            let defaults = MenuBarDisplaySettings.sharedDefaults
+            self.pendingResets.removeAll { !$0.provider.isEnabled(defaults) }
+            if !self.pendingResets.isEmpty {
+                self.play(resetType: self.pendingResets.removeFirst().type)
+            }
         }
     }
 
@@ -212,13 +259,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var radarStore: CodexRadarStore?
     private var statusBarController: StatusBarController?
     private let confettiOverlayController = ScreenConfettiOverlayController()
-    private lazy var usageNotificationController = UsageNotificationController { [weak self] resetType in
-        self?.confettiOverlayController.play(resetType: resetType)
-    }
+    private lazy var usageNotificationController = UsageNotificationController(
+        discardConfetti: { [weak self] provider in
+            self?.confettiOverlayController.discardPending(for: provider)
+        },
+        playConfetti: { [weak self] provider, resetType in
+            self?.confettiOverlayController.enqueue(provider: provider, resetType: resetType)
+        }
+    )
     private let updater = AppUpdater.shared
     private let settingsWindowOpener = SettingsWindowOpener()
 
-    /// 启动各供应商独立状态源和菜单入口；Go 的开关与刷新失败不阻塞 Codex 启动。
+    /// 启动各供应商独立状态源和菜单入口，网络刷新由各供应商后台调度。
     func applicationDidFinishLaunching(_ notification: Notification) {
         offerLegacyConfigurationMigration()
         updater.start()
@@ -237,6 +289,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         )
         usageNotificationController.seed(with: viewModel.snapshot)
+        SettingsWindowPresenter.shared.useUsageModel(viewModel)
         let radarStore = CodexRadarStore()
         self.viewModel = viewModel
         self.radarStore = radarStore
@@ -430,7 +483,7 @@ final class StatusBarController: NSObject {
         defaultsObservers.append(observer)
     }
 
-    /// 同时监听 Codex 与 Go，读数或开关改变时重新测量同一个菜单栏项目。
+    /// 监听各供应商的读数和启用开关，状态变化时重新测量同一个菜单栏项目。
     private func observeUsageChanges() {
         openCodeGoObserver = OpenCodeGoStore.shared.objectWillChange.sink { [weak self] _ in
             DispatchQueue.main.async { self?.applyStatusDisplay() }
@@ -495,8 +548,8 @@ final class StatusBarController: NSObject {
         let animates = activityDisplay.isVisible && !reduceMotion
             && activityDisplay.state != .completed && activityDisplay.state != .succeeded
         let statusView = StatusBarLabel(
-            viewModel: viewModel,
-            activityStore: activityStore,
+            display: display,
+            activityDisplay: activityDisplay,
             settings: settings,
             statusWidth: statusWidth,
             layout: layout
@@ -746,6 +799,7 @@ final class StatusBarController: NSObject {
             alignPopoverWindow(to: sender)
             activatePopoverWindow()
             Task { await viewModel.refreshLocalCodexUsage() }
+            Task { await viewModel.refreshLocalAntigravityUsage() }
             Task { await viewModel.refreshResetCreditsIfNeeded() }
         }
     }
@@ -783,9 +837,8 @@ final class StatusBarController: NSObject {
 /// 将统一布局渲染到唯一的菜单栏按钮；文字明暗跟随菜单栏自身外观，各供应商共用排版规则。
 private struct StatusBarLabel: View {
     @Environment(\.colorScheme) private var colorScheme
-    @ObservedObject private var openCodeGoStore = OpenCodeGoStore.shared
-    @ObservedObject var viewModel: UsageViewModel
-    @ObservedObject var activityStore: CodexHookActivityStore
+    let display: MenuBarLayoutDisplay
+    let activityDisplay: CodexHookActivityDisplay
     let settings: MenuBarDisplaySettings
     let statusWidth: CGFloat
     let layout: MenuBarLayout
@@ -794,19 +847,10 @@ private struct StatusBarLabel: View {
         content
     }
 
-    /// 渲染已启用的布局项目，Go 和既有供应商共享同一按钮与字体规则。
+    /// 渲染已启用的布局项目，各供应商共享同一按钮与字体规则。
     private var content: some View {
-        let display = MenuBarLayoutDisplay(
-            layout: layout,
-            snapshot: viewModel.snapshot,
-            settings: settings,
-            geminiSnapshot: viewModel.geminiSnapshot,
-            openCodeGoEnabled: openCodeGoStore.isEnabled,
-            openCodeGoSnapshot: openCodeGoStore.snapshot
-        )
         let lines = display.codexLines
         let trailingGeminiLines = display.trailingGeminiLines
-        let activityDisplay = menuBarActivityDisplay
         return HStack(alignment: .center, spacing: 0) {
             if activityDisplay.isVisible && !layout.containsIcon {
                 activityGlyph(activityDisplay)
@@ -949,14 +993,6 @@ private struct StatusBarLabel: View {
             )
         Color.clear
             .frame(width: CodexHookActivityDisplay.menuBarIndicatorSpacing)
-    }
-
-    /// 设置关闭或 hook 回到空闲时，菜单栏活动指示完全不参与布局。
-    private var menuBarActivityDisplay: CodexHookActivityDisplay {
-        guard settings.showsHookActivityLight else {
-            return CodexHookActivityDisplay(snapshot: nil)
-        }
-        return activityStore.display
     }
 
     /// 两行读数沿用行距设置但限制为紧凑值，避免项目高度超过真实菜单栏。
