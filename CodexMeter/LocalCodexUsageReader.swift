@@ -491,7 +491,7 @@ struct LocalCodexUsageReader: Sendable {
                 daily[day, default: .zero].add(event.usage)
                 let model = event.model ?? source.model
                 let price = pricing.price(for: model, on: day)
-                if let price, let cost = Self.estimatedCost(for: event.usage, price: price, serviceTier: event.serviceTier, model: model) {
+                if let price, let cost = Self.estimatedCost(for: event.usage, price: price, serviceTier: event.serviceTier, model: model, on: day) {
                     priceSources.insert(price.source)
                     dailyCosts[day, default: 0] += cost
                     if day >= monthDay {
@@ -574,8 +574,13 @@ struct LocalCodexUsageReader: Sendable {
         }
         var candidates = Set(cache.sessions.keys)
         if let root = databaseURL?.deletingLastPathComponent() {
+            var visitedRoots = Set<String>()
             for directory in ["sessions", "archived_sessions"] {
-                if let files = FileManager.default.enumerator(at: root.appendingPathComponent(directory),
+                let rawDirectoryURL = root.appendingPathComponent(directory)
+                // FileManager.enumerator 不会自动穿透顶层目录软链接，先解析真实目录并按规范路径去重。
+                let resolvedDirectoryURL = rawDirectoryURL.resolvingSymlinksInPath()
+                guard visitedRoots.insert(resolvedDirectoryURL.standardizedFileURL.path).inserted else { continue }
+                if let files = FileManager.default.enumerator(at: resolvedDirectoryURL,
                     includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
                     for case let url as URL in files where url.path.hasSuffix(".jsonl") || url.path.hasSuffix(".jsonl.zst") {
                         candidates.insert(Self.canonicalRolloutPath(url.path))
@@ -992,12 +997,40 @@ struct LocalCodexUsageReader: Sendable {
         return formatter
     }
 
+    /// 按单次请求 token 与服务层级估算美元费用（供单测直接校验阶梯价与 Ultrafast 促销日期倍率）。
+    static func estimatedCost(
+        input: Int64,
+        cachedInput: Int64 = 0,
+        cacheWriteInput: Int64 = 0,
+        output: Int64 = 0,
+        price: LocalCodexPricing.Price,
+        serviceTier: String?,
+        model: String,
+        on day: String? = nil
+    ) -> Double? {
+        estimatedCost(
+            for: SessionTokenUsage(
+                input: input,
+                cachedInput: cachedInput,
+                cacheWriteInput: cacheWriteInput,
+                output: output,
+                reasoningOutput: 0
+            ),
+            price: price,
+            serviceTier: serviceTier,
+            model: model,
+            on: day
+        )
+    }
+
     /// 按请求输入阈值和明确的服务层级计价；缺少实际使用桶的单价或未知层级时返回 nil。
+    /// 支持 GPT-6.2/6.1 家族的 Fast、Flex 及日期感知 Ultrafast 倍率（2027-03-01 前促销 3x，之后 6x）。
     private static func estimatedCost(
         for tokens: SessionTokenUsage,
         price: LocalCodexPricing.Price,
         serviceTier: String?,
-        model: String
+        model: String,
+        on day: String? = nil
     ) -> Double? {
         let cached = min(tokens.cachedInput, tokens.input)
         let writes = min(tokens.cacheWriteInput, tokens.input - cached)
@@ -1008,20 +1041,30 @@ struct LocalCodexUsageReader: Sendable {
         let writeRate = long ? price.cacheWriteAboveThreshold : price.cacheWritePerMillion
         let outputRate = long ? price.outputAboveThreshold ?? price.outputPerMillion : price.outputPerMillion
         guard cached == 0 || cachedRate != nil, writes == 0 || writeRate != nil else { return nil }
-        let modern = ["gpt-6-astra", "gpt-6-sol", "gpt-6.1-sol", "gpt-6-luna"].contains(LocalCodexPricingCatalog.key(model))
+        let normalized = LocalCodexPricingCatalog.key(model)
+        let modern = [
+            "gpt-6-astra", "gpt-6-sol", "gpt-6-luna",
+            "gpt-6.1-sol", "gpt-6.1-terra",
+            "gpt-6.2-astra", "gpt-6.2-sol"
+        ].contains(normalized)
         let multiplier: Double
         switch serviceTier?.lowercased() {
         case nil, "", "default", "standard", "auto": multiplier = 1
         case "priority", "fast":
-            let normalized = LocalCodexPricingCatalog.key(model)
             guard modern || (["gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"].contains(normalized) && !long) else { return nil }
             multiplier = 2
         case "flex", "batch":
             guard modern else { return nil }
             multiplier = 0.5
         case "ultrafast":
-            guard ["gpt-6.1-sol", "gpt-6-astra"].contains(LocalCodexPricingCatalog.key(model)) else { return nil }
-            multiplier = 6
+            if ["gpt-6.1-sol", "gpt-6-astra"].contains(normalized) {
+                multiplier = 6
+            } else if ["gpt-6.2-sol", "gpt-6.2-astra"].contains(normalized) {
+                // GPT-6.2 官方 Ultrafast 促销倍率在 2027-03-01 前为 3x，之后恢复 6x。
+                multiplier = (day ?? "9999-12-31") < "2027-03-01" ? 3 : 6
+            } else {
+                return nil
+            }
         default: return nil
         }
         let cost = (Double(uncached) * inputRate + Double(cached) * (cachedRate ?? 0)
